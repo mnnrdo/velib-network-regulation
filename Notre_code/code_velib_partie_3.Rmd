@@ -1,0 +1,1100 @@
+---
+title: "code_velib_partie_3"
+output: html_document
+---
+
+## Sujet 2 : Hackathon Vélib’ Métropole — Partie 3 : Maintenance et capacité logistique
+
+Analyse des ressources de maintenance, des flux entre stations et ateliers (injections / ramassages) et de la capacité de transport de la flotte de régulation (camions de 6 à 15 places).
+
+```{r}
+#Library
+
+library(tidyverse)
+library(readxl)
+library(dplyr)
+library(stringr)
+library(ggplot2)
+library(janitor)
+library(readr)
+library(stringi)
+```
+
+La capaciter des chacune des flotte de véhicule :
+
+-   22 camions d'une capacité de 6 vélos.
+-   18 camions d'une capacité de 15 vélos.
+-   15 camions "plateau" d'une capacité de 13 vélos.
+-   6 camions "plateau" d'une capacité de 15 vélos.
+
+#### Creation table de véhicule vélo :
+
+```{r}
+vehicule <- c("camions_6", "camions_15", "camions_plateau_13", "camions_plateau_15")
+nbr_vehicule <- c(22, 18, 15, 6)
+nbr_velo <- c(6,15,13,15)
+
+data_vehicule <- data.frame(Vehicule = vehicule, Nbr_vehicule = nbr_vehicule, Nbr_velo = nbr_velo)
+
+data_vehicule <- data_vehicule %>%
+  mutate(nbr_max_velo_trans = Nbr_vehicule * Nbr_velo)
+
+# Calcul du plafond logistique global
+capacite_theorique_flotte <- sum(data_vehicule$nbr_max_velo_trans)
+# Résultat : 687 places disponibles pour une rotation complète
+
+
+atelier <- c("Villeneuve_la_Garenne", "Alfortville")
+latitude <- c(48.9396, 48.8049)
+longitude <- c(2.3276, 2.4277)
+
+atelier_Vélib <- data.frame(Atelier = atelier, latitude = latitude, Longitude = longitude)
+```
+
+Nettoyage :
+
+```{r}
+rm(list = c("vehicule","nbr_vehicule","nbr_velo", "atelier", "capacite_theorique_flotte", "latitude", "longitude"))
+```
+
+### Maintenant mouvement des véhicules :
+
+```{r}
+#######################################################################
+# FONCTION DE LECTURE — 100% ROBUSTE
+#    => toutes les colonnes en texte (évite tous les conflits)
+#######################################################################
+
+read_with_date <- function(path) {
+  
+  # extraire la date du fichier
+  d  <- str_extract(basename(path), "\\d{4}-\\d{2}-\\d{2}")
+  
+  # lire toutes les colonnes en "text"
+  df <- read_excel(path, col_types = "text")
+  
+  # nettoyage des noms de colonnes
+  df <- clean_names(df)
+  
+  # ajouter les colonnes utilitaires
+  df$DateFichier   <- as.Date(d)
+  df$SourceFichier <- basename(path)
+  
+  return(df)
+}
+```
+
+##### Mois de février et juin 2023 ateliers-vers-stations:
+
+```{r}
+
+
+#######################################################################
+# 1) DÉFINIR LA RACINE (chemin ABSOLU)
+#######################################################################
+
+root_project <- "path/to/Sujet_2_Velib" # Adapter selon l'emplacement local des données
+
+# Dossier 14‑Hackathon
+root <- file.path(root_project, "Data", "14-Hackathon")
+stopifnot(dir.exists(root))
+
+
+#######################################################################
+# 2) LOCALISER automatiquement le dossier "04_Régulation_mouvements_ateliers"
+#    (accents neutralisés)
+#######################################################################
+
+subdirs <- list.files(root, full.names = TRUE)
+subdirs_ascii <- stri_trans_general(basename(subdirs), "Latin-ASCII")
+
+# Recherche du dossier (tolérance accents)
+is_reg <- grepl("regulation_mouvements_ateliers", tolower(subdirs_ascii))
+
+cands <- subdirs[is_reg]
+
+# Si plusieurs candidats → on garde celui avec "ateliers-vers-stations"
+if (length(cands) > 1L) {
+  has_avs <- vapply(
+    cands,
+    function(p) dir.exists(file.path(p, "ateliers-vers-stations")),
+    logical(1)
+  )
+  cands <- cands[has_avs]
+}
+
+stopifnot(length(cands) >= 1L)
+
+reg_dir <- cands[1]   # on prend le bon dossier
+cat("Dossier Régulation détecté :\n", reg_dir, "\n\n")
+
+
+#######################################################################
+# 3) DÉFINIR LES DOSSIERS DES MOIS À LIRE
+#######################################################################
+
+feb_dir  <- file.path(reg_dir, "ateliers-vers-stations", "2023_02")
+june_dir <- file.path(reg_dir, "ateliers-vers-stations", "2023_06")
+
+stopifnot(dir.exists(feb_dir))
+stopifnot(dir.exists(june_dir))
+
+
+#######################################################################
+# 4) LISTE DES FICHIERS
+#######################################################################
+
+files_feb  <- list.files(feb_dir,  pattern = "\\.xlsx$", full.names = TRUE)
+files_june <- list.files(june_dir, pattern = "\\.xlsx$", full.names = TRUE)
+
+stopifnot(length(files_feb)  > 0)
+stopifnot(length(files_june) > 0)
+
+
+#######################################################################
+# 5) LECTURE EFFECTIVE DES FICHIERS
+#######################################################################
+
+data_feb_at_st  <- bind_rows(lapply(files_feb,  read_with_date))
+data_june_at_st <- bind_rows(lapply(files_june, read_with_date))
+
+data_feb_at_st <- data_feb_at_st %>%
+  mutate(total = as.numeric(total),
+         vae = as.numeric(vae),
+         vm = as.numeric(vm))
+
+data_june_at_st <- data_june_at_st %>%
+  mutate(total = as.numeric(total),
+         vae = as.numeric(vae),
+         vm = as.numeric(vm))
+
+# fusion finale février + juin
+data_at_st <- bind_rows(data_feb_at_st, data_june_at_st) %>%
+  rename(latitude  = latitude_station_depose,
+         longitude = longitude_station_depose)
+
+
+#######################################################################
+# 6) OPTIONNEL : conversion automatique des colonnes
+#######################################################################
+
+data_at_st <- type_convert(data_at_st)
+
+#######################################################################
+# 7) APERÇU FINAL
+#######################################################################
+
+glimpse(data_at_st)
+
+
+``
+```
+
+##### Mois de février et juin 2023 ateliers vers stations:
+
+```{r}
+
+#######################################################################
+# 1) DÉFINIR LA RACINE (chemin ABSOLU)
+#######################################################################
+
+root_project <- "path/to/Sujet_2_Velib" # Adapter selon l'emplacement local des données
+
+# Dossier 14‑Hackathon
+root <- file.path(root_project, "Data", "14-Hackathon")
+stopifnot(dir.exists(root))
+
+
+#######################################################################
+# 2) LOCALISER automatiquement le dossier "04_Régulation_mouvements_ateliers"
+#    (accents neutralisés)
+#######################################################################
+
+subdirs <- list.files(root, full.names = TRUE)
+subdirs_ascii <- stri_trans_general(basename(subdirs), "Latin-ASCII")
+
+# Recherche du dossier (tolérance accents)
+is_reg <- grepl("regulation_mouvements_ateliers", tolower(subdirs_ascii))
+
+cands <- subdirs[is_reg]
+
+# Si plusieurs candidats → on garde celui avec "stations-vers-ateliers"
+if (length(cands) > 1L) {
+  has_avs <- vapply(
+    cands,
+    function(p) dir.exists(file.path(p, "stations-vers-ateliers")),
+    logical(1)
+  )
+  cands <- cands[has_avs]
+}
+
+stopifnot(length(cands) >= 1L)
+
+reg_dir <- cands[1]   # on prend le bon dossier
+cat("Dossier Régulation détecté :\n", reg_dir, "\n\n")
+
+
+#######################################################################
+# 3) DÉFINIR LES DOSSIERS DES MOIS À LIRE
+#######################################################################
+
+feb_dir  <- file.path(reg_dir, "stations-vers-ateliers", "2023_02")
+june_dir <- file.path(reg_dir, "stations-vers-ateliers", "2023_06")
+
+stopifnot(dir.exists(feb_dir))
+stopifnot(dir.exists(june_dir))
+
+files_feb  <- list.files(feb_dir,  pattern = "\\.xlsx$", full.names = TRUE)
+files_june <- list.files(june_dir, pattern = "\\.xlsx$", full.names = TRUE)
+
+stopifnot(length(files_feb)  > 0)
+stopifnot(length(files_june) > 0)
+
+
+#######################################################################
+# 4) LISTE DES FICHIERS
+#######################################################################
+
+files_feb  <- list.files(feb_dir,  pattern = "\\.xlsx$", full.names = TRUE)
+files_june <- list.files(june_dir, pattern = "\\.xlsx$", full.names = TRUE)
+
+stopifnot(length(files_feb)  > 0)
+stopifnot(length(files_june) > 0)
+
+#######################################################################
+# 5) LECTURE EFFECTIVE DES FICHIERS
+#######################################################################
+
+data_feb_st_at  <- bind_rows(lapply(files_feb,  read_with_date))
+data_june_st_at <- bind_rows(lapply(files_june, read_with_date))
+
+data_feb_st_at<- data_feb_st_at %>%
+  mutate(total = as.numeric(total),
+         vae = as.numeric(vae),
+         vm = as.numeric(vm))
+
+data_june_st_at <- data_june_st_at %>%
+  mutate(total = as.numeric(total),
+         vae = as.numeric(vae),
+         vm = as.numeric(vm))
+
+# fusion finale février + juin
+data_st_at <- bind_rows(data_feb_st_at, data_june_st_at) %>%
+  rename(latitude  = latitude_station_prise,
+         longitude = longitude_station_prise)
+  
+
+#######################################################################
+# 6) OPTIONNEL : conversion automatique des colonnes
+#######################################################################
+
+data_st_at <- type_convert(data_st_at) 
+
+#######################################################################
+# 7) APERÇU FINAL
+#######################################################################
+
+glimpse(data_st_at)
+
+```
+
+Nettoyage :
+
+```{r}
+rm(list = c("cands","feb_dir","files_feb", "files_june", "is_reg", "june_dir", "reg_dir", "root", "root_project", "subdirs", "subdirs_ascii"))
+```
+
+#### Nettoyage Table
+
+```{r}
+# Vérification des bornes pour latitude et la longitude
+verifier_coordonnees <- function(df) {
+  # 1. Identifier les lignes aberrantes
+  valeurs_aberrantes <- df %>%
+    filter(latitude < -90 | latitude > 90 | 
+           longitude < -180 | longitude > 180 |
+           is.na(latitude) | is.na(longitude))
+  
+  # 2. Vérifier si la table est correcte
+  est_valide <- nrow(valeurs_aberrantes) == 0
+  
+  # 3. Retourner le résultat
+  if (est_valide) {
+    return(list(status = TRUE, message = "Toutes les coordonnées sont valides."))
+  } else {
+    return(list(status = FALSE, erreurs = valeurs_aberrantes))
+  }
+}
+
+# Utilisation :
+verifier_coordonnees(data_at_st)
+verifier_coordonnees(data_st_at)
+
+# Vérification que la variable total velo est bien la somme des vae et des vm
+
+verifier_velo <- function(df) {
+  # 1. Identifier les lignes aberrantes
+  valeurs_aberrantes <- df %>%
+    filter(total != vae + vm)
+  
+  # 2. Vérifier si la table est correcte
+  est_valide <- nrow(valeurs_aberrantes) == 0
+  
+  # 3. Retourner le résultat
+  if (est_valide) {
+    return(list(status = TRUE, message = "Toutes les coordonnées sont valides."))
+  } else {
+    return(list(status = FALSE, erreurs = valeurs_aberrantes))
+  }
+}
+
+# Utilisation :
+verifier_velo(data_at_st)
+verifier_velo(data_st_at)
+```
+
+Fonction pour voir si tout les véhucule sont utliser
+
+```{r}
+verifier_capacite <- function(data_base, nom_colonne_total) {
+  # On récupère le vecteur des mouvements
+  mouvements <- data_base[[nom_colonne_total]]
+  
+  
+  # Création du vecteur de résultat de manière vectorisée (plus rapide en R)
+  resultats <- ifelse(mouvements <= capacite_theorique_flotte, "Non", "Oui")
+  
+  return(resultats)
+}
+```
+
+Nombre de vélo total pour un mois février :
+
+```{r}
+
+# Préparation du premier dataset (Ramassés)
+df_ramasser <- data_feb_st_at %>%
+  group_by(DateFichier) %>%
+  summarise(velo_transport = sum(total)) %>%
+  mutate(Type = "Ramassés")
+
+# Préparation du deuxième dataset (Déposés)
+df_deposer <- data_feb_at_st %>%
+  group_by(DateFichier) %>%
+  summarise(velo_transport = sum(total)) %>%
+  mutate(Type = "Déposés")
+
+# Fusion des deux
+data_complet <- bind_rows(df_ramasser, df_deposer)
+
+ggplot(data_complet, aes(x = DateFichier, y = velo_transport, color = Type)) +
+  geom_line(size = 1) +
+  scale_color_manual(values = c("Ramassés" = "#BD6C99FF", "Déposés" = "#C43142FF")) +
+  labs(
+    title = "Mouvements de vélos en station (Février)",
+    x = "Date",
+    y = "Nombre de vélos",
+    color = "Action"
+  ) +
+  theme_minimal()
+
+
+# histogramme des vélos ramasser en février
+station_ramassage_feb <- data_feb_st_at %>%
+  group_by(nom_station_prise) %>%
+  summarise(velo_transport = sum(total)) %>%
+  slice_max(velo_transport, n = 10) # On ne garde que le Top 20 pour la lisibilité
+
+
+ggplot(station_ramassage_feb, aes(x = reorder(nom_station_prise, velo_transport), y = velo_transport)) +
+  geom_col(fill = "#BD6C99FF") + 
+  coord_flip() + # On tourne le graphique pour lire les noms des stations
+  labs(
+    title = "Top 10 des stations : Volume de vélos envoyés en atelier (Février)",
+    x = "Stations",
+    y = "Nombre total de vélos ramassés"
+  ) +
+  theme_minimal()
+
+
+# histogramme des vélos réparer en février
+station_reparer_feb <- data_feb_at_st %>%
+  group_by(nom_station_depose) %>%
+  summarise(velo_transport = sum(total)) %>%
+  slice_max(velo_transport, n = 10) # On ne garde que le Top 20 pour la lisibilité
+
+
+ggplot(station_reparer_feb, aes(x = reorder(nom_station_depose, velo_transport), y = velo_transport)) +
+  geom_col(fill = "#C43142FF") + 
+  coord_flip() + # On tourne le graphique pour lire les noms des stations
+  labs(
+    title = "Top 10 des stations : Volume de vélos Réparer (Février)",
+    x = "Stations",
+    y = "Nombre total de vélos réparer"
+  ) +
+  theme_minimal()
+
+
+# vélo qui sont ramasser et réparer 
+
+
+```
+
+Nombre de vélo total pour un mois juin :
+
+```{r}
+
+# Préparation du premier dataset (Ramassés)
+df_ramasser <- data_june_st_at %>%
+  group_by(DateFichier) %>%
+  summarise(velo_transport = sum(total)) %>%
+  mutate(Type = "Ramassés")
+
+# Préparation du deuxième dataset (Déposés)
+df_deposer <- data_june_at_st %>%
+  group_by(DateFichier) %>%
+  summarise(velo_transport = sum(total)) %>%
+  mutate(Type = "Déposés")
+
+# Fusion des deux
+data_complet <- bind_rows(df_ramasser, df_deposer)
+
+ggplot(data_complet, aes(x = DateFichier, y = velo_transport, color = Type)) +
+  geom_line(size = 1) +
+  scale_color_manual(values = c("Ramassés" = "#BD6C99FF", "Déposés" = "#C43142FF")) +
+  labs(
+    title = "Mouvements de vélos en station (Juin)",
+    x = "Date",
+    y = "Nombre de vélos",
+    color = "Action"
+  ) +
+  theme_minimal()
+
+
+# histogramme des vélos ramacer en juin
+station_ramassage_june <- data_june_st_at %>%
+  group_by(nom_station_prise) %>%
+  summarise(velo_transport = sum(total)) %>%
+  slice_max(velo_transport, n = 10) # On ne garde que le Top 20 pour la lisibilité
+
+
+ggplot(station_ramassage_june, aes(x = reorder(nom_station_prise, velo_transport), y = velo_transport)) +
+  geom_col(fill = "#BD6C99FF") + 
+  coord_flip() + # On tourne le graphique pour lire les noms des stations
+  labs(
+    title = "Top 10 des stations : Volume de vélos envoyés en atelier (Juin)",
+    x = "Stations",
+    y = "Nombre total de vélos ramassés"
+  ) +
+  theme_minimal()
+
+
+# histogramme des vélos réparer en juin
+station_reparer_june <- data_june_at_st %>%
+  group_by(nom_station_depose) %>%
+  summarise(velo_transport = sum(total)) %>%
+  slice_max(velo_transport, n = 10) # On ne garde que le Top 20 pour la lisibilité
+
+
+ggplot(station_reparer_june, aes(x = reorder(nom_station_depose, velo_transport), y = velo_transport)) +
+  geom_col(fill = "#C43142FF") + 
+  coord_flip() + # On tourne le graphique pour lire les noms des stations
+  labs(
+    title = "Top 10 des stations : Volume de vélos Réparer (Juin)",
+    x = "Stations",
+    y = "Nombre total de vélos réparer"
+  ) +
+  theme_minimal()
+```
+
+Nettoyage
+
+```{r}
+
+rm(list = c("cands","feb_dir","files_feb", "files_june", "is_reg", "june_dir", "reg_dir", "root", "root_project", "subdirs", "subdirs_ascii", "df_deposer", "df_ramasser", "station_ramassage_feb", "station_ramassage_june", "station_reparer_feb", "station_reparer_june"))
+```
+
+### Le Test T de Student (Comparer Février et Juin)
+
+```{r}
+
+# Février 
+velo_feb_ramasser <- data_feb_st_at %>%
+  group_by(DateFichier) %>%
+  summarise(Total_global = sum(total))
+
+velo_feb_deposer <- data_feb_at_st %>%
+  group_by(DateFichier) %>%
+  summarise(Total_global = sum(total))
+
+charge_journaliere_feb <- bind_rows(
+  velo_feb_ramasser %>% mutate(action = "Ramassage"),
+  velo_feb_deposer %>% mutate(action = "Dépôt")
+) %>% 
+  filter(DateFichier != "2023-02-19") %>%
+  group_by(DateFichier) %>%
+  summarise(charge_totale = sum(Total_global)) %>%
+  mutate(mois = "Février")
+
+
+# Juin
+velo_june_ramasser <- data_june_st_at %>%
+  group_by(DateFichier) %>%
+  summarise(Total_global = sum(total))
+
+velo_june_deposer <- data_june_at_st %>%
+  group_by(DateFichier) %>%
+  summarise(Total_global = sum(total))
+
+charge_journaliere_june <- bind_rows(
+  velo_june_ramasser %>% mutate(action = "Ramassage"),
+  velo_june_deposer %>% mutate(action = "Dépôt")
+) %>% 
+  group_by(DateFichier) %>%
+  summarise(charge_totale = sum(Total_global)) %>%
+  mutate(mois = "June")
+
+# --- FUSION DES DEUX MOIS ---
+data_test_final <- bind_rows(charge_journaliere_feb, charge_journaliere_june)
+```
+
+test
+
+```{r}
+
+t_test_result <- t.test(charge_totale ~ mois, data = data_test_final)
+
+print(t_test_result)
+```
+
+Nettoyage :
+
+```{r}
+
+rm(list = c("charge_journaliere_feb", "charge_journaliere_june", "data_complet", "t_test_result", "velo_feb_deposer", "velo_feb_ramasser", "velo_june_deposer", "velo_june_ramasser"))
+```
+
+### Vélo élécritrique ou Vélo normale :
+
+```{r}
+
+# type vélo ramasser dans les stations Feb
+type_vae_vm_feb_ramasser <- data_feb_st_at %>%
+  summarise(
+    total_vae = sum(vae, na.rm = TRUE),
+    total_vm = sum(vm, na.rm = TRUE)
+  )
+
+# type vélo déposer dans les stations Feb
+type_vae_vm_feb_deposer <- data_feb_at_st %>%
+  summarise(
+    total_vae = sum(vae, na.rm = TRUE),
+    total_vm = sum(vm, na.rm = TRUE)
+  )
+
+# On combine les deux en ajoutant une étiquette pour les différencier
+bilan_velo_feb <- bind_rows(
+  type_vae_vm_feb_ramasser %>% mutate(action = "Ramassage"),
+  type_vae_vm_feb_deposer %>% mutate(action = "Dépôt")
+)
+
+
+bilan_long <- bilan_velo_feb %>%
+  pivot_longer(cols = c(total_vae, total_vm), 
+               names_to = "type_velo", 
+               values_to = "quantite")
+
+# type vélo ramasser dans les stations June 
+type_vae_vm_june_ramasser <- data_june_st_at %>%
+  summarise(
+    total_vae = sum(vae, na.rm = TRUE),
+    total_vm = sum(vm, na.rm = TRUE)
+  )
+  
+
+# type vélo déposer dans les stations June
+type_vae_vm_june_deposer <- data_june_at_st %>%
+  summarise(
+    total_vae = sum(vae, na.rm = TRUE),
+    total_vm = sum(vm, na.rm = TRUE)
+  )
+
+
+# On combine les deux en ajoutant une étiquette pour les différencier
+bilan_velo_june <- bind_rows(
+  type_vae_vm_june_ramasser %>% mutate(action = "Ramassage"),
+  type_vae_vm_june_deposer %>% mutate(action = "Dépôt")
+)
+
+
+bilan_long_1 <- bilan_velo_june %>%
+  pivot_longer(cols = c(total_vae, total_vm), 
+               names_to = "type_velo", 
+               values_to = "quantite")
+
+# On ajoute le mois lors de la création du bilan
+bilan_total <- bind_rows(
+  bilan_long %>% mutate(mois = "Février"),
+  bilan_long_1 %>% mutate(mois = "Juin")
+)
+
+# Graphique avec facettes
+ggplot(bilan_total, aes(x = action, y = quantite, fill = type_velo)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~ mois) + # Sépare le graphique en deux (Fev vs Juin)
+  labs(title = "Logistique Vélib : Comparaison Février vs Juin",
+       x = "Action logistique",
+       y = "Nombre de vélos",
+       fill = "Type de Vélib") +
+  scale_fill_manual(values = c("total_vae" = "#C43142FF", "total_vm" = "#F2994EFF"),
+                    labels = c("VAE (Électrique)", "VM (Mécanique)")) +
+  theme_minimal()
+```
+
+Nettoyage :
+
+```{r}
+
+rm(list = c("bilan_long","bilan_long_1","bilan_total", "bilan_velo_feb", "bilan_velo_june", "type_vae_vm_feb_deposer", "type_vae_vm_feb_ramasser", "type_vae_vm_june_deposer", "type_vae_vm_june_ramasser"))
+```
+
+### Le Graphique de "Charge Opérationnelle Journalière"
+
+```{r}
+
+# moyenne velo ramasser dans les stations Feb par jours
+moyenne_velo_feb_ramasser <- data_feb_st_at %>%
+  summarise(
+    moyenne = sum(total)/28
+  )
+
+# moyenne vélo déposer dans les stations Feb par jours
+moyenne_velo_feb_reparer <- data_feb_at_st %>%
+  summarise(
+    moyenne = sum(total)/27
+  )
+
+# moyenne velo ramasser dans les stations Juin par jours
+moyenne_velo_june_ramasser <- data_june_st_at %>%
+  summarise(
+    moyenne = sum(total)/30
+  )
+
+# moyenne vélo déposer dans les stations Juin par jours
+moyenne_velo_june_reparer <- data_june_at_st %>%
+  summarise(
+    moyenne = sum(total)/30
+  )
+
+# Bilan Feb
+moyenne_feb <- bind_rows(
+  moyenne_velo_feb_ramasser %>% mutate(action = "Ramassage"),
+  moyenne_velo_feb_reparer %>% mutate(action = "Dépôt")
+) %>% mutate(mois = "Février")
+
+# Bilan Juin
+moyenne_june <- bind_rows(
+  moyenne_velo_june_ramasser %>% mutate(action = "Ramassage"),
+  moyenne_velo_june_reparer %>% mutate(action = "Dépôt")
+) %>% mutate(mois = "Juin")
+
+# Assemblage final
+moyenne_total <- bind_rows(moyenne_feb, moyenne_june)
+
+
+# Graphique avec facettes
+ggplot(moyenne_total, aes(x = mois, y = moyenne, fill = action)) +
+  geom_col(position = "dodge") +
+  # Ajout des étiquettes de texte
+  geom_text(
+    aes(label = round(moyenne, 1)), # On arrondit à 1 décimale pour la clarté
+    position = position_dodge(width = 0.9), # Doit correspondre à la largeur par défaut des barres
+    vjust = -0.5, # Ajustement vertical pour placer le texte JUSTE AU-DESSUS de la barre
+    size = 4      # Taille de la police
+  ) +
+  labs(
+    title = "Moyenne journalière des vélos transportés",
+    x = "Mois",
+    y = "Nombre moyen de vélos",
+    fill = "Type de Vélib"
+  ) +
+  scale_fill_manual(
+    values = c("Ramassage" = "#C43142FF", "Dépôt" = "#F2994EFF"),
+    labels = c("Dépôt","Ramassage")
+  ) +
+  # Optionnel : On augmente un peu la limite de l'axe Y pour que les chiffres ne soient pas coupés
+  expand_limits(y = max(moyenne_total$moyenne) * 1.1) +
+  theme_minimal()
+```
+
+Nettoyage :
+
+```{r}
+rm(list = c("moyenne_velo_feb_ramasser","moyenne_velo_feb_reparer","moyenne_velo_june_ramasser","moyenne_velo_june_reparer","moyenne_feb", "moyenne_june"))
+```
+
+### Distances géographiques
+
+```{r}
+
+station_ramassage_feb <- data_feb_st_at %>%
+  group_by(nom_station_prise) %>%
+  summarise(
+    total_velo = sum(total, na.rm = TRUE),
+    # On récupère la première latitude/longitude rencontrée pour cette station
+    latitude  = first(latitude_station_prise), 
+    longitude = first(longitude_station_prise),
+    .groups = "drop"
+  ) %>%
+  rename(station = nom_station_prise)
+
+station_depot_feb <- data_feb_at_st %>%
+  group_by(nom_station_depose) %>%
+  summarise(
+    total_velo = sum(total, na.rm = TRUE),
+    latitude  = first(latitude_station_depose),
+    longitude = first(longitude_station_depose),
+    .groups = "drop"
+  ) %>%
+  rename(station = nom_station_depose)
+
+# Fusion finale
+station_feb <- bind_rows(
+  station_depot_feb %>% mutate(action = "Dépot"),
+  station_ramassage_feb %>% mutate(action = "Ramassage")
+) %>%
+ mutate(
+  latitude = as.numeric(latitude),
+  longitude = as.numeric(longitude),
+)
+
+
+# juin 
+station_ramassage_june <- data_june_st_at %>%
+  group_by(nom_station_prise) %>%
+  summarise(
+    total_velo = sum(total, na.rm = TRUE),
+    # On récupère la première latitude/longitude rencontrée pour cette station
+    latitude  = first(latitude_station_prise), 
+    longitude = first(longitude_station_prise),
+    .groups = "drop"
+  ) %>%
+  rename(station = nom_station_prise)
+
+station_depot_june <- data_june_at_st %>%
+  group_by(nom_station_depose) %>%
+  summarise(
+    total_velo = sum(total, na.rm = TRUE),
+    latitude  = first(latitude_station_depose),
+    longitude = first(longitude_station_depose),
+    .groups = "drop"
+  ) %>%
+  rename(station = nom_station_depose)
+
+# Fusion finale
+station_june <- bind_rows(
+  station_depot_june %>% mutate(action = "Dépot"),
+  station_ramassage_june %>% mutate(action = "Ramassage")
+) %>%
+  mutate(
+    latitude = as.numeric(latitude),
+    longitude = as.numeric(longitude),
+  )
+
+
+```
+
+Nettoyage :
+
+```{r}
+
+rm(list = c("station_ramassage_feb", "station_ramassage_june", "station_depot_feb", "station_depot_june"))
+```
+
+#### Calculer la distance Station-Atelier
+
+```{r}
+
+library(geosphere)
+
+# Fonction pour trouver la distance à l'atelier le plus proche
+dist_atelier_proche <- function(lat, lon) {
+  # Distances vers les 2 ateliers
+  dists <- distHaversine(
+    matrix(c(lon, lat), ncol = 2),
+    matrix(c(atelier_Vélib$Longitude, atelier_Vélib$latitude), ncol = 2)
+  )
+  return(min(dists) / 1000) # Conversion en km
+}
+
+
+# Fevrier 
+station_feb_dist <- station_feb %>%
+  rowwise() %>%
+  mutate(
+    # On calcule les distances pour trouver le min
+    dist_km = dist_atelier_proche(latitude, longitude),
+    
+    # On identifie quel atelier est le plus proche
+    # (On compare la distance calculée aux deux ateliers pour nommer le gagnant)
+    dist_atl1 = distHaversine(c(longitude, latitude), c(2.3276, 48.9396)) / 1000,
+    atelier_proche = if_else(dist_km == dist_atl1, "Villeneuve_la_Garenne", "Alfortville")
+  ) %>%
+  ungroup()
+
+# Résumé de la charge par atelier
+charge_par_atelier_feb <- station_feb_dist %>%
+  group_by(atelier_proche) %>%
+  summarise(
+    nombre_stations = n(),
+    total_velos_juin = sum(total_velo),
+    distance_moyenne = mean(dist_km)
+  )
+
+print(charge_par_atelier_feb)
+
+
+# Juin
+station_june_dist <- station_june %>%
+  rowwise() %>%
+  mutate(
+    # On calcule les distances pour trouver le min
+    dist_km = dist_atelier_proche(latitude, longitude),
+    
+    # On identifie quel atelier est le plus proche
+    # (On compare la distance calculée aux deux ateliers pour nommer le gagnant)
+    dist_atl1 = distHaversine(c(longitude, latitude), c(2.3276, 48.9396)) / 1000,
+    atelier_proche = if_else(dist_km == dist_atl1, "Villeneuve_la_Garenne", "Alfortville")
+  ) %>%
+  ungroup()
+
+# Résumé de la charge par atelier
+charge_par_atelier_june <- station_june_dist %>%
+  group_by(atelier_proche) %>%
+  summarise(
+    nombre_stations = n(),
+    total_velos_juin = sum(total_velo),
+    distance_moyenne = mean(dist_km)
+  )
+
+print(charge_par_atelier_june)
+```
+
+#### Calcul du temps opérationnel
+
+```{r}
+
+# Paramètres logistiques
+vitesse_camion <- 12        # km/h
+temps_manut_h <- 5/60       # 5 minutes par vélo
+cap_petit <- 6              # Nouveau standard
+cap_grand <- 15             # Pour les grosses stations
+nb_petits_dispo <- 22       # Votre limite de flotte légère
+
+#fevrier
+# Calcul du temps par station
+analyse_vrp_feb <- station_feb_dist %>%
+  mutate(
+    # STRATÉGIE : Si la station demande beaucoup de vélos, on imagine 
+    # l'usage d'un gros camion (15), sinon le petit (6).
+    cap_utilisee = ifelse(total_velo > 10, cap_grand, cap_petit),
+    
+    # Nombre de rotations nécessaires
+    nb_rotations = ceiling(total_velo / cap_utilisee),
+    
+    # Temps de route (aller-retour * rotations)
+    temps_route_h = (dist_km * 2 * nb_rotations) / vitesse_camion,
+    
+    # Temps de manutention (fixe par vélo)
+    temps_travail_h = total_velo * temps_manut_h,
+    
+    temps_total_station_h = temps_route_h + temps_travail_h
+  )
+
+# Statistiques globales pour Juin
+stats_vrp_feb <- analyse_vrp_feb %>%
+  summarise(
+    distance_cumulee_km = sum(dist_km * 2 * nb_rotations),
+    heures_route_totale = sum(temps_route_h),
+    heures_manut_totale = sum(temps_travail_h),
+    besoin_temporel_total = sum(temps_total_station_h),
+    # Estimation du nombre de passages en gros camions
+    besoin_gros_camions = sum(cap_utilisee == 15)
+  )
+
+# Calcul du nombre de camions nécessaires (sur une base de 7h productives par jour)
+camions_necessaires_feb<- (stats_vrp_feb$besoin_temporel_total / 28) / 7
+
+print(stats_vrp_feb)
+print(paste("Camions théoriques nécessaires pour février :", round(camions_necessaires_feb)))
+
+#juin
+# Calcul du temps par station
+analyse_vrp_juin <- station_june_dist %>%
+  mutate(
+    # STRATÉGIE : Si la station demande beaucoup de vélos, on imagine 
+    # l'usage d'un gros camion (15), sinon le petit (6).
+    cap_utilisee = ifelse(total_velo > 10, cap_grand, cap_petit),
+    
+    # Nombre de rotations nécessaires
+    nb_rotations = ceiling(total_velo / cap_utilisee),
+    
+    # Temps de route (aller-retour * rotations)
+    temps_route_h = (dist_km * 2 * nb_rotations) / vitesse_camion,
+    
+    # Temps de manutention (fixe par vélo)
+    temps_travail_h = total_velo * temps_manut_h,
+    
+    temps_total_station_h = temps_route_h + temps_travail_h
+  )
+
+# Statistiques globales pour Juin
+stats_vrp_juin <- analyse_vrp_juin %>%
+  summarise(
+    distance_cumulee_km = sum(dist_km * 2 * nb_rotations),
+    heures_route_totale = sum(temps_route_h),
+    heures_manut_totale = sum(temps_travail_h),
+    besoin_temporel_total = sum(temps_total_station_h),
+    # Estimation du nombre de passages en gros camions
+    besoin_gros_camions = sum(cap_utilisee == 15)
+  )
+
+# Calcul du nombre de camions nécessaires (sur une base de 7h productives par jour)
+camions_necessaires_juin <- (stats_vrp_juin$besoin_temporel_total / 30) / 7
+
+print(stats_vrp_juin)
+print(paste("Camions théoriques nécessaires pour juin :", round(camions_necessaires_juin)))
+```
+
+### Le Graphique de "Pression Logistique" (Camions nécessaires )
+
+```{r}
+
+#février
+
+# On prépare les prises
+prises_feb <- data_feb_st_at %>%
+  select(nom_station_prise, total) %>%
+  group_by(nom_station = nom_station_prise) %>%
+  summarise(total_prise = sum(total, na.rm = TRUE))
+
+# On prépare les dépôts
+depots_feb <- data_feb_at_st %>%
+  select(nom_station_depose, total) %>%
+  group_by(nom_station = nom_station_depose) %>%
+  summarise(total_depose = sum(total, na.rm = TRUE))
+
+# On fusionne et on calcule
+mouvement_Quotidien_Feb <- full_join(prises_feb, depots_feb, by = "nom_station") %>%
+  mutate(
+    # replace_na permet de transformer les NA en 0 pour pouvoir faire l'addition
+    total_mouvements = replace_na(total_prise, 0) + replace_na(total_depose, 0),
+    total_g_moyenne = total_mouvements / 27,
+    effectif = case_when(
+      total_g_moyenne <= 2  ~ "1-2", 
+      total_g_moyenne <= 6  ~ "3-6", 
+      total_g_moyenne <= 15 ~ "7-15", 
+      total_g_moyenne > 15  ~ "+15"
+    ),
+    # On ordonne les catégories pour le futur graphique
+    effectif = factor(effectif, levels = c("1-2", "3-6", "7-15", "+15"))
+  ) %>%
+  group_by(effectif) %>%
+  summarise(class_nbr = n())
+  
+
+# Juin 
+
+# On prépare les prises
+prises_june <- data_june_st_at %>%
+  select(nom_station_prise, total) %>%
+  group_by(nom_station = nom_station_prise) %>%
+  summarise(total_prise = sum(total, na.rm = TRUE))
+
+# On prépare les dépôts
+depots_june <- data_june_at_st %>%
+  select(nom_station_depose, total) %>%
+  group_by(nom_station = nom_station_depose) %>%
+  summarise(total_depose = sum(total, na.rm = TRUE))
+
+# On fusionne et on calcule
+mouvement_Quotidien_June <- full_join(prises_june, depots_june, by = "nom_station") %>%
+  mutate(
+    # replace_na permet de transformer les NA en 0 pour pouvoir faire l'addition
+    total_mouvements = replace_na(total_prise, 0) + replace_na(total_depose, 0),
+    total_g_moyenne = total_mouvements / 27,
+    effectif = case_when(
+      total_g_moyenne <= 2  ~ "1-2", 
+      total_g_moyenne <= 6  ~ "3-6", 
+      total_g_moyenne <= 15 ~ "7-15", 
+      total_g_moyenne > 15  ~ "+15"
+    ),
+    # On ordonne les catégories pour le futur graphique
+    effectif = factor(effectif, levels = c("1-2", "3-6", "7-15", "+15"))
+  ) %>%
+  group_by(effectif) %>%
+  summarise(class_nbr = n())
+```
+
+graphe :
+
+```{r}
+
+# Février 
+
+ggplot(mouvement_Quotidien_Feb, aes(x = effectif, y = class_nbr, fill = effectif)) +
+  geom_col() + # Pas besoin de dodge ici car vous n'avez qu'une barre par catégorie x
+  geom_text(
+    aes(label = class_nbr), 
+    vjust = -0.5, 
+    size = 4,
+    fontface = "bold"
+  ) +
+  labs(
+    title = "Pression Logistique - Mois de Février",
+    subtitle = "Répartition des stations selon le nombre de mouvements quotidiens (Prises + Dépôts)",
+    x = "Nombre de mouvements par jour",
+    y = "Nombre de stations concernées",
+    fill = "Tranches"
+  ) +
+  scale_fill_brewer(palette = "Reds") + # Un dégradé de rouge pour évoquer la "pression"
+  scale_fill_manual(
+    values = c("1-2" = "#C43142FF", "3-6" = "#F2994EFF", "7-15" = "#BD6C99FF")
+  ) +
+  expand_limits(y = max(mouvement_Quotidien_Feb$class_nbr) * 1.1) +
+  theme_minimal() +
+  theme(legend.position = "none") # On cache la légende car l'axe X est explicite
+
+
+
+# Juin 
+
+ggplot(mouvement_Quotidien_June, aes(x = effectif, y = class_nbr, fill = effectif)) +
+  geom_col() + # Pas besoin de dodge ici car vous n'avez qu'une barre par catégorie x
+  geom_text(
+    aes(label = class_nbr), 
+    vjust = -0.5, 
+    size = 4,
+    fontface = "bold"
+  ) +
+  labs(
+    title = "Pression Logistique - Mois de Juin",
+    subtitle = "Répartition des stations selon le nombre de mouvements quotidiens (Prises + Dépôts)",
+    x = "Nombre de mouvements par jour",
+    y = "Nombre de stations concernées",
+    fill = "Tranches"
+  ) +
+  scale_fill_brewer(palette = "Reds") + # Un dégradé de rouge pour évoquer la "pression"
+  scale_fill_manual(
+    values = c("1-2" = "#C43142FF", "3-6" = "#F2994EFF", "7-15" = "#BD6C99FF")
+  ) +
+  expand_limits(y = max(mouvement_Quotidien_Feb$class_nbr) * 1.1) +
+  theme_minimal() +
+  theme(legend.position = "none") # On cache la légende car l'axe X est explicite
+```
+
+Nettoyage :
+
+```{r}
+rm(list = c("mouvement_Quotidien_Feb", "mouvement_Quotidien_June"))
+```

@@ -1,0 +1,782 @@
+---
+title: "code_velib"
+output: html_document
+date: "2026-03-11"
+---
+
+## Sujet 2 : Hackathlon Vélib’ Métropole - Régulation des stations Partie 2 : L'analyse de l'etat du réseau et de la regulation directe
+
+Commençons par importer les librairies :
+
+```{r setup, message=FALSE}
+library(tidyverse) 
+library(readxl) 
+library(lubridate) 
+library(janitor)
+```
+
+#### Préparation et "Nettoyage" des données
+
+Définissons maintenant notre chemin de données :
+
+```{r setup}
+base_path_absolu <- "path/to/Sujet_2_Velib/Data/14-Hackathon" # Adapter selon l'emplacement local des données
+tous_les_dossiers <- list.files(base_path_absolu, full.names = TRUE)
+```
+
+Les fonctions pour lire tous les excels :
+
+```{r}
+read_all_excel<- function(folder){
+
+  files <- list.files( path = folder, pattern = "\\.xlsx", recursive =
+  TRUE, full.names = TRUE )
+  
+  if(length(files) == 0) {
+    stop(paste("Attention : R n'a trouvé AUCUN fichier Excel dans le dossier", folder))
+  }
+  
+  df_list <- lapply(files, function(f){
+    read_excel(f, col_types = "text")
+  })
+
+bind_rows(df_list) }
+
+read_all_excel_avec_date <- function(folder){
+  files <- list.files(path = folder, pattern = "\\.xlsx", recursive = TRUE, full.names = TRUE)
+  
+  df_list <- lapply(files, function(f){
+    df <- read_excel(f, col_types = "text")
+    df$fichier_source <- basename(f)                     # On ajoute une colonne avec le nom du fichier
+    return(df)
+  })
+  bind_rows(df_list) 
+}
+```
+
+Créons maintenant les database suivantes :
+
+-   les mouvements de régulations entre les stations
+
+-   l'historique de remplissage
+
+```{r Mouvements_de_régulations_entre_les_stations}
+regulation_stations_path <- tous_les_dossiers[3]
+regulation_stations <- read_all_excel_avec_date(regulation_stations_path)
+
+regulation_stations <- regulation_stations %>% 
+  clean_names() %>%
+  mutate(
+    total = as.numeric(total), 
+    vae = as.numeric(vae), 
+    vm = as.numeric(vm),
+    
+    # GESTION DU TEMPS : On extrait la date (les 10 premiers caractères du nom du fichier)
+    date_mouvement = ymd(str_sub(fichier_source, 1, 10))
+  )
+```
+
+```{r Historique_de_remplissage}
+stations_path <- tous_les_dossiers[2]
+stations <- read_all_excel(stations_path)
+
+stations <- stations %>% clean_names()
+
+stations <- stations %>%
+  mutate(
+    date_mise_a_jour = as.numeric(date_mise_a_jour),
+    
+    date_mise_a_jour = excel_numeric_to_date(date_mise_a_jour, include_time = TRUE),
+    
+    vm_disponibles = as.numeric(vm_disponibles), 
+    vae_disponibles = as.numeric(vae_disponibles), 
+    total_bikes = vm_disponibles + vae_disponibles 
+  )
+```
+
+Nettoyage des tables :
+
+```{r Nettoyage_historique_de_remplissage}
+# 1. Conversion des dernières colonnes utiles en format numérique
+stations <- stations %>%
+  mutate(
+    vm_indisponibles = as.numeric(vm_indisponibles),
+    vae_indisponibles = as.numeric(vae_indisponibles),
+    nombre_de_diapasons_disponibles = as.numeric(nombre_de_diapasons_disponibles)
+  )
+
+# 2. Calcul de la Capacité Totale et du Taux d'occupation
+stations <- stations %>%
+  mutate(
+    capacite_totale = total_bikes + vm_indisponibles + vae_indisponibles + nombre_de_diapasons_disponibles,
+    taux_occupation = ifelse(capacite_totale > 0, total_bikes / capacite_totale, 0)
+  )
+
+# 3. Filtrage des anomalies
+anomalies <- stations %>% 
+  filter(total_bikes < 0 | capacite_totale < 0 | taux_occupation > 1)
+
+print(paste("Nombre d'anomalies détectées :", nrow(anomalies)))
+
+stations_propres <- stations %>%
+  filter(total_bikes >= 0, capacite_totale >= 0, taux_occupation <= 1)
+```
+
+```{r Nettoyage_mouvements_de_régulations_entre_les_stations}
+anomalies_reg <- regulation_stations %>% 
+  filter(
+    total < 0 | vae < 0 | vm < 0 |           # Pas de vélos négatifs
+    total != (vae + vm) |                    # Le total DOIT être VAE + VM
+    nom_station_prise == nom_station_depose  # On ne régule pas une station sur elle-même
+  )
+
+print(paste("Nombre d'anomalies détectées dans les régulations :", nrow(anomalies_reg)))
+
+regulation_propres <- regulation_stations %>%
+  filter(
+    total >= 0, 
+    vae >= 0, 
+    vm >= 0, 
+    total == (vae + vm),
+    nom_station_prise != nom_station_depose
+  ) %>%
+  # On peut enlever la colonne fichier_source qui ne sert plus à rien
+  select(-fichier_source)
+```
+
+Nettoyage de l'environnement :
+
+```{r}
+rm(list = c("anomalies", "anomalies_reg", "regulation_stations", "stations"))
+rm(list = c("base_path_absolu", "tous_les_dossiers", "regulation_stations_path", "stations_path"))
+rm(list = c("read_all_excel", "read_all_excel_avec_date"))
+```
+
+#### Palmarès des stations en "crise"
+
+```{r Analyse_Stations}
+palmares_stations <- stations_propres %>%
+  group_by(nom_station)%>%
+  summarise(
+    total_mesures = n(),
+    
+    pct_temps_vide = (sum(taux_occupation == 0, na.rm = TRUE) / n())*100,
+    pct_temps_pleine = (sum(taux_occupation == 1, na.rm = TRUE) / n())*100
+  )%>%
+  filter(total_mesures > 100)
+```
+
+Maintenant que l'on a le tableau "général", on peut récuperer le top 10 (dans les deux cas)
+
+```{r Top_10}
+top_10_vides <- palmares_stations %>%
+  arrange(desc(pct_temps_vide)) %>%
+  slice_head(n = 10)
+
+top_10_pleines <- palmares_stations %>%
+  arrange(desc(pct_temps_pleine)) %>%
+  slice_head(n = 10)
+```
+
+On peut aussi chercher a compter combien de stations sont dans un état "critique" (par exemple, vide plus de 7.5% du temps)
+
+```{r}
+nb_stations_tres_vide <- palmares_stations %>%
+  filter(pct_temps_vide > 7.5)%>%
+  nrow()
+
+pct_reseau_vide <- round((nb_stations_tres_vide / nrow(palmares_stations))*100, 1)
+
+nb_stations_tres_pleine <- palmares_stations %>%
+  filter(pct_temps_pleine > 7.5)%>%
+  nrow()
+
+pct_reseau_pleine <- round((nb_stations_tres_pleine / nrow(palmares_stations))*100, 1)
+```
+
+Visualisation de tout le reseau
+
+```{r}
+ggplot(palmares_stations, aes(x = pct_temps_vide)) +
+  geom_histogram(binwidth = 1, fill = "#C43142FF", color = "black", alpha = 0.8)+
+  labs(
+    title = "Repartition des 1443 stations selon leur temps passé à l'état vide",
+    subtitle = "Fevrier et juin 2023",
+    x = "Pourcentage du temps passé à 0 vélo (%)",
+    y = "Nombre de stations"
+  ) + 
+  theme_minimal()
+```
+
+```{r}
+ggplot(palmares_stations, aes(x = pct_temps_pleine)) +
+  geom_histogram(binwidth = 1, fill = "#4D6291FF", color = "black", alpha = 0.8)+
+  labs(
+    title = "Repartition des 1443 stations selon leur temps passé à l'état pleine",
+    subtitle = "Fevrier et juin 2023",
+    x = "Pourcentage du temps passé à 0 place (%)",
+    y = "Nombre de stations"
+  ) + 
+  theme_minimal()
+```
+
+On souhaite ici rendre les points un peu transparents pour voir où ils s'agglutinent, voici ce que ça donne :
+
+```{r}
+ggplot(palmares_stations, aes(x = pct_temps_vide, y = pct_temps_pleine)) +
+  geom_point(color = "#BD6C99FF", alpha = 0.4, size = 2) +
+  
+  geom_vline(xintercept = 7.5, linetype = "dashed", color = "#C43142FF") +
+  geom_hline(yintercept = 7.5, linetype = "dashed", color = "#4D6291FF") +
+  
+  labs(
+    title = "Profil des 1443 stations Vélib' face aux ruptures de stock",
+    subtitle = "Les lignes en pointillés indiquent le seuil critique de 7.5% du temps",
+    x = "Temps passé totalement VIDE (% de temps)",
+    y = "Temps passé totalement PLEINE (% de temps)"
+  ) +
+  theme_minimal()
+```
+
+#### Comparaison février / juin
+
+On extrait le mois de notre colonne date
+
+```{r}
+stations_propres <- stations_propres %>%
+  mutate(mois = month(date_mise_a_jour, label = TRUE, abbr = FALSE))
+```
+
+On recalcule le palmarès, mais cette fois en groupant par Station ET par Mois !
+
+```{r}
+palmares_mois <- stations_propres %>%
+  group_by(nom_station, mois) %>%
+  summarise(
+    total_mesures = n(),
+    pct_temps_vide = (sum(taux_occupation == 0, na.rm = TRUE) / n()) * 100,
+    pct_temps_pleine = (sum(taux_occupation == 1, na.rm = TRUE) / n()) * 100,
+    .groups = "drop"
+  ) %>%
+  filter(total_mesures > 100)
+```
+
+On passe au format "long" pour préparer le graphique combiné
+
+```{r}
+palmares_mois_long <- palmares_mois %>%
+  select(nom_station, mois, pct_temps_vide, pct_temps_pleine) %>%
+  pivot_longer(
+    cols = c(pct_temps_vide, pct_temps_pleine),
+    names_to = "etat",
+    values_to = "pourcentage"
+  ) %>%
+  mutate(etat = case_when(
+    etat == "pct_temps_vide" ~ "Temps passé VIDE (0 vélo)",
+    etat == "pct_temps_pleine" ~ "Temps passé PLEINE (0 place)"
+  ))
+```
+
+On trace le double histogramme comparatif !
+
+```{r}
+ggplot(palmares_mois_long, aes(x = pourcentage, fill = etat)) +
+  geom_histogram(binwidth = 5, position = "dodge", color = "black", alpha = 0.8) +
+  scale_fill_manual(values = c("Temps passé PLEINE (0 place)" = "#4D6291FF", 
+                               "Temps passé VIDE (0 vélo)" = "#C43142FF")) +
+  # LA MAGIE EST ICI : on sépare le graphique en fonction du mois
+  facet_wrap(~ mois, ncol = 1) + 
+  labs(
+    title = "Saisonnalité de la crise : Février vs Juin 2023",
+    subtitle = "Répartition des stations selon leur temps d'indisponibilité",
+    x = "Pourcentage du temps passé dans cet état (%)",
+    y = "Nombre de stations",
+    fill = "État critique"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
+```
+
+#### Ma pire station : 1er juin 2023
+
+On définit notre cible
+
+```{r}
+ma_station_critique <- "Damrémont - Caulaincourt" 
+
+regulation_propres %>%
+  filter(
+    (nom_station_prise == "Damrémont - Caulaincourt" | nom_station_depose == "Damrémont - Caulaincourt"),
+    month(date_mouvement) == 6
+  ) %>%
+  group_by(date_mouvement) %>%
+  summarise(nombre_interventions = n(), total_velos_bouges = sum(total)) %>%
+  arrange(desc(nombre_interventions)) %>%
+  head(3)
+
+jour_etudie <- ymd("2023-06-18")
+```
+
+On isole l'évolution minute par minute pour cette journée
+
+```{r}
+evolution_journee <- stations_propres %>%
+  filter(
+    nom_station == ma_station_critique,
+    date(date_mise_a_jour) == jour_etudie
+  )
+```
+
+On va chercher dans la table régulation ce qu'ont fait les agents ce jour-là
+
+```{r}
+regulations_du_jour <- regulation_propres %>%
+  filter(
+    date_mouvement == jour_etudie,
+    (nom_station_depose == ma_station_critique | nom_station_prise == ma_station_critique)
+  )
+```
+
+On calcule le bilan de l'intervention des camions pour l'afficher
+
+```{r}
+velos_deposes <- sum(regulations_du_jour$total[regulations_du_jour$nom_station_depose == ma_station_critique])
+velos_retires <- sum(regulations_du_jour$total[regulations_du_jour$nom_station_prise == ma_station_critique])
+
+bilan_texte <- paste("Intervention SMOVENGO :", velos_deposes, "vélos déposés |", velos_retires, "vélos retirés")
+```
+
+On trace le graphique final !
+
+```{r}
+ggplot(evolution_journee, aes(x = date_mise_a_jour, y = total_bikes)) +
+  geom_line(color = "#4D6291FF", size = 1) +
+  geom_area(fill = "#4D6291FF", alpha = 0.2) + 
+  geom_hline(yintercept = 0, color = "#C43142FF", linetype = "dashed", size = 1) + 
+  labs(
+    title = paste("Évolution du stock :", ma_station_critique),
+    subtitle = paste("Date : 18 Juin 2023 |", bilan_texte),
+    x = "Heure de la journée",
+    y = "Nombre de vélos disponibles"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+ma_station_critique <- "Damrémont - Caulaincourt"
+```
+
+On calcule sa "journée type" pour Février et pour Juin (on groupe par mois et par heure pour faire la moyenne)
+
+```{r}
+profil_comparatif <- stations_propres %>%
+  filter(nom_station == ma_station_critique) %>%
+  mutate(
+    mois = month(date_mise_a_jour, label = TRUE, abbr = FALSE),
+    heure = hour(date_mise_a_jour)
+  ) %>%
+  group_by(mois, heure) %>%
+  summarise(
+    moyenne_velos = mean(total_bikes, na.rm = TRUE), 
+    .groups = "drop"
+  )
+```
+
+On trace le graphique avec les deux courbes (on veut afficher les heures de 2 en 2)
+
+```{r}
+ggplot(profil_comparatif, aes(x = heure, y = moyenne_velos, color = mois)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 3) + 
+  scale_color_manual(values = c("février" = "#4D6291FF", "juin" = "#C43142FF")) +
+  geom_hline(yintercept = 0, color = "black", linetype = "dashed") +
+  labs(
+    title = paste("Journée type de la station :", ma_station_critique),
+    subtitle = "Comparaison du stock moyen par heure (Février vs Juin 2023)",
+    x = "Heure de la journée (0h - 23h)",
+    y = "Nombre moyen de vélos disponibles",
+    color = "Mois"
+  ) +
+  theme_minimal() +
+  scale_x_continuous(breaks = seq(0, 23, by = 2)) 
+```
+
+Cependant, en regardant ce graphique, on remarque un problème majeur : on n'utilise seulement la moyenne, sans utiliser de mesures de dispersion. On modifie donc le code de la manière suivante :
+
+```{r}
+profil_comparatif <- stations_propres %>%
+  filter(nom_station == ma_station_critique) %>%
+  mutate(
+    mois = month(date_mise_a_jour, label = TRUE, abbr = FALSE),
+    heure = hour(date_mise_a_jour)
+  ) %>%
+  group_by(mois, heure) %>%
+  summarise(
+    moyenne_velos = mean(total_bikes, na.rm = TRUE), 
+    mediane_velos = median(total_bikes, na.rm = TRUE), # Médiane (moins sensible aux extrêmes)
+    ecart_type_velos = sd(total_bikes, na.rm = TRUE),  # Écart-type pour la variance
+    q25_velos = quantile(total_bikes, 0.25, na.rm = TRUE), # Percentile 25
+    q75_velos = quantile(total_bikes, 0.75, na.rm = TRUE), # Percentile 75
+    .groups = "drop"
+  )
+```
+
+On ajoute un "ruban" de dispersion dans le graphique pour montrer la dispersion (entre le 25e et le 75e percentile) :
+
+```{r}
+ggplot(profil_comparatif, aes(x = heure, color = mois, fill = mois)) +
+  geom_ribbon(aes(ymin = q25_velos, ymax = q75_velos), alpha = 0.2, color = NA) +
+  
+  # La courbe de la médiane
+  geom_line(aes(y = mediane_velos), size = 1.2) +
+  geom_point(aes(y = mediane_velos), size = 3) + 
+  
+  scale_color_manual(values = c("février" = "#4D6291FF", "juin" = "#C43142FF")) +
+  scale_fill_manual(values = c("février" = "#4D6291FF", "juin" = "#C43142FF")) +
+  geom_hline(yintercept = 0, color = "black", linetype = "dashed") +
+  
+  labs(
+    title = paste("Journée type de la station :", ma_station_critique),
+    subtitle = "Médiane du stock et zone de dispersion (50% des jours se trouvent dans la zone colorée)",
+    x = "Heure de la journée (0h - 23h)",
+    y = "Nombre médian de vélos disponibles",
+    color = "Mois",
+    fill = "Mois"
+  ) +
+  theme_minimal() +
+  scale_x_continuous(breaks = seq(0, 23, by = 2))
+```
+
+#### Temps de survie
+
+**EXEMPLE**
+
+On élargit la fenêtre sur 2 jours (18 et 19 juin) pour voir la suite de l'histoire
+
+```{r}
+analyse_survie <- stations_propres %>%
+  filter(
+    nom_station == "Damrémont - Caulaincourt",
+    date_mise_a_jour >= ymd("2023-06-18"),
+    date_mise_a_jour < ymd("2023-06-20")
+  ) %>%
+  arrange(date_mise_a_jour) %>%
+  mutate(saut_velos = total_bikes - lag(total_bikes, default = first(total_bikes)))
+```
+
+On détecte l'heure exacte du passage du camion (le plus gros saut de la journée)
+
+```{r}
+moment_depot <- analyse_survie %>%
+  filter(saut_velos == max(saut_velos, na.rm = TRUE)) %>%
+  slice(1)
+heure_camion <- moment_depot$date_mise_a_jour
+nb_velos_deposes <- moment_depot$saut_velos
+```
+
+On cherche le premier "0" qui arrive APRÈS ce dépôt
+
+```{r}
+moment_zero <- analyse_survie %>%
+  filter(date_mise_a_jour > heure_camion, total_bikes == 0) %>%
+  slice(1)
+
+heure_zero <- moment_zero$date_mise_a_jour
+```
+
+On calcule le temps de survie !
+
+```{r}
+temps_survie_minutes <- as.numeric(difftime(heure_zero, heure_camion, units = "mins"))
+temps_survie_heures <- round(temps_survie_minutes / 60, 1)
+
+# 4. On affiche le verdict dans la console
+print("--- BILAN DE SURVIE ---")
+print(paste("Camion repéré le :", heure_camion, "avec", nb_velos_deposes, "vélos déposés."))
+print(paste("Station retombée à ZÉRO le :", heure_zero))
+print(paste("TEMPS DE SURVIE :", round(temps_survie_minutes), "minutes (soit environ", temps_survie_heures, "heures)."))
+```
+
+**MOYEN**
+
+```{r}
+survie_globale <- stations_propres %>%
+  arrange(nom_station, date_mise_a_jour) %>%
+  group_by(nom_station) %>%
+  mutate(
+    est_vide = ifelse(total_bikes == 0, 1, 0),
+    cycle_id = cumsum(est_vide)
+  ) %>%
+  filter(total_bikes > 0) %>% 
+  group_by(nom_station, cycle_id) %>%
+  summarise(
+    debut_cycle = min(date_mise_a_jour),
+    fin_cycle = max(date_mise_a_jour),
+    duree_survie_heures = as.numeric(difftime(fin_cycle, debut_cycle, units = "hours")),
+    .groups = "drop"
+  ) %>%
+  group_by(nom_station) %>%
+  summarise(
+    temps_moyen_survie_heures = round(mean(duree_survie_heures, na.rm = TRUE), 1)
+  )
+```
+
+Ajout d'une colonne a notre tableau
+
+```{r}
+palmares_stations <- palmares_stations %>%
+  left_join(survie_globale, by = "nom_station")
+
+print("Temps de survie moyen (en heures) des pires stations :")
+palmares_stations %>% 
+  arrange(desc(pct_temps_vide)) %>% 
+  select(nom_station, pct_temps_vide, temps_moyen_survie_heures) %>% 
+  head(10)
+```
+
+#### Modèle de Kaplan-Meier
+
+```{r}
+# install.packages(c("survival", "survminer"))
+library(survival)
+library(survminer)
+```
+
+Préparation des données pour Kaplan-Meier :
+
+-   On crée un identifiant unique pour chaque "cycle de vie" du stock
+
+-   On ne garde que les moments où la station "vit" (a des vélos)
+
+-   On enlève les cycles instantanés aberrants
+
+```{r}
+analyse_km <- stations_propres %>%
+  filter(nom_station == ma_station_critique) %>%
+  arrange(date_mise_a_jour) %>%
+  mutate(
+    # Un événement "mort" = la station tombe à 0
+    est_vide = ifelse(total_bikes == 0, 1, 0),
+    cycle_id = cumsum(est_vide) 
+  ) %>%
+  filter(total_bikes > 0) %>%
+  group_by(cycle_id) %>%
+  summarise(
+    duree_survie_heures = as.numeric(difftime(max(date_mise_a_jour), min(date_mise_a_jour), units = "hours")),
+    evenement = 1, 
+    .groups = "drop"
+  ) %>% 
+  filter(duree_survie_heures > 0)
+```
+
+Création du modèle de Kaplan-Meier
+
+On demande au modèle : "Prédit moi la survie (durée vs événement) de l'ensemble"
+
+```{r}
+modele_km <- survfit(Surv(duree_survie_heures, evenement) ~ 1, data = analyse_km)
+```
+
+Tracé du graphique professionnel de survie
+
+```{r}
+ggsurvplot(
+  modele_km,
+  data = analyse_km,
+  conf.int = TRUE,           
+  palette = "#C43142FF",     
+  risk.table = TRUE,         
+  risk.table.col = "strata",
+  title = paste("Probabilité de survie du stock :", ma_station_critique),
+  xlab = "Temps écoulé depuis le réapprovisionnement (Heures)",
+  ylab = "Probabilité que la station ne soit pas vide (%)",
+  legend = "none",
+  xlim = c(0, 24),          
+  break.time.by = 4,        
+  ggtheme = theme_minimal()
+)
+```
+
+### Solutions possible
+
+#### Graphique "coup d'avance" :
+
+Simulation de l'auto-régulation
+
+```{r}
+simulation_bonus <- profil_comparatif %>%
+  filter(mois == "juin") %>%
+  mutate(
+    # À partir de 7h du matin, on simule l'arrivée de 5 vélos par des usagers
+    # Les heures précédentes (0h-6h) restent identiques
+    velos_simules = ifelse(heure >= 7, moyenne_velos + 5, moyenne_velos)
+  )
+```
+
+Graphique :
+
+```{r}
+ggplot(profil_comparatif, aes(x = heure, y = moyenne_velos, color = mois)) +
+  # Les courbes réelles (février et juin)
+  geom_line(size = 1.2, alpha = 0.5) + 
+  geom_point(size = 3, alpha = 0.5) + 
+  
+  # La courbe simulée
+  geom_line(data = simulation_bonus, aes(x = heure, y = velos_simules), 
+            color = "#BD6C99FF", linetype = "dashed", size = 1.5) +
+  geom_point(data = simulation_bonus, aes(x = heure, y = velos_simules), 
+             color = "#BD6C99FF", size = 3, shape = 17) + # Forme 17 = petit triangle
+  
+  # ajout des annotations + fleche
+  annotate("text", x = 6.5, y = 8.5, 
+           label = "Bonus usager\n(+5 vélos à 7h)", 
+           color = "#BD6C99FF", fontface = "bold", hjust = 1) +
+  
+  annotate("segment", x = 7, xend = 7, 
+           y = simulation_bonus$moyenne_velos[simulation_bonus$heure == 7] + 0.5, 
+           yend = simulation_bonus$velos_simules[simulation_bonus$heure == 7] - 0.5, 
+           arrow = arrow(length = unit(0.3, "cm"), type = "closed"), 
+           color = "#BD6C99FF", size = 1.2) +
+  
+  geom_hline(yintercept = 0, color = "black", linetype = "dashed") +
+  scale_color_manual(values = c("février" = "#4D6291FF", "juin" = "#C43142FF")) +
+  labs(
+    title = paste("Simulation d'autorégulation :", ma_station_critique),
+    subtitle = "Effet théorique d'un bonus incitatif rapportant 5 vélos à 7h du matin (Base : Juin)",
+    x = "Heure de la journée (0h - 23h)",
+    y = "Nombre moyen de vélos disponibles",
+    color = "Mois (Situation réelle)"
+  ) +
+  theme_minimal() +
+  scale_x_continuous(breaks = seq(0, 23, by = 2)) +
+  theme(legend.position = "bottom")
+```
+
+#### Carte des "ponts de régulation"
+
+On crée un petit jeu de données avec des coordonnées fictives (proportionnelles) pour placer nos stations sur le graphique.
+
+```{r}
+carte_concept <- data.frame(
+  nom = c("Point de départ\n(Station Saturée)", 
+          "Destination initiale\n(Station Normale)", 
+          "Station Alternative\n(Station Vide !)", 
+          "Autre station\n(Normale)"),
+  lon = c(1, 2.5, 3.5, 4), # Coordonnées X fictives
+  lat = c(1, 4, 4.5, 3),   # Coordonnées Y fictives
+  etat = c("Mur (0 place)", "Normale", "Désert (0 vélo)", "Normale")
+)
+```
+
+On trace la carte schématique
+
+```{r}
+ggplot() +
+  # Les stations
+  geom_point(data = carte_concept, aes(x = lon, y = lat, color = etat), size = 8) +
+  
+  scale_color_manual(values = c(
+    "Mur (0 place)" = "#4D6291FF",    
+    "Désert (0 vélo)" = "#C43142FF",   
+    "Normale" = "grey70"              
+  )) +
+
+  geom_text(data = carte_concept, aes(x = lon, y = lat, label = nom), 
+            vjust = 2, size = 4, fontface = "bold", color = "black") +
+  
+  # Les trajets (fleches)
+  
+  # Le trajet naturel : Départ -> Destination initiale
+  geom_curve(aes(x = 1.1, y = 1.2, xend = 2.4, yend = 3.8), 
+             color = "grey50", linetype = "dotted", size = 1, curvature = -0.2, 
+             arrow = arrow(length = unit(0.3, "cm"))) +
+  
+  # Le trajet BONUS : Départ -> Station Vide
+  geom_curve(aes(x = 1.2, y = 1.1, xend = 3.3, yend = 4.3), 
+             color = "#BD6C99FF", size = 1.5, curvature = 0.2, 
+             arrow = arrow(length = unit(0.5, "cm"), type = "closed")) +
+  
+  
+  # Les annotations
+  annotate("text", x = 1.5, y = 3, label = "Trajet habituel", 
+           color = "grey50", angle = 60, size = 4) +
+  
+  annotate("text", x = 2.8, y = 2.2, label = "🎁 Bonus de régulation\n(+ 15 min offertes)", 
+           color = "#BD6C99FF", fontface = "bold", size = 5, angle = 30) +
+  
+  # Esthétique finale
+  labs(
+    title = "Stratégie d'Autorégulation : Le Pont de Régulation",
+    subtitle = "Inciter l'usager à dévier légèrement de sa route pour réapprovisionner une station critique",
+    color = "État de la station :"
+  ) +
+  theme_void() + 
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 12, hjust = 0.5, color = "grey30"),
+    plot.margin = margin(1, 1, 1, 1, "cm") # Ajoute un peu de marge autour du dessin
+  )
+```
+
+#### Sablier du temps de survie
+
+Création des coordonnées pour dessiner un sablier géométrique
+
+```{r}
+cadre_sablier <- data.frame(
+  x = c(-1, 1, 0, -1, -1, 1, 0, 1),
+  y = c(1, 1, 0, -1, 1, -1, 0, 1)
+)
+
+sable_haut <- data.frame(
+  x = c(-0.25, 0.25, 0),
+  y = c(0.25, 0.25, 0)
+)
+
+sable_bas <- data.frame(
+  x = c(-0.95, 0.95, 0.2, -0.2),
+  y = c(-0.95, -0.95, -0.2, -0.2)
+)
+```
+
+Construction du graphique avec ggplot2
+
+```{r}
+ggplot() +
+  # Le sable en bas 
+  geom_polygon(data = sable_bas, aes(x = x, y = y), fill = "#C43142FF", alpha = 0.8) +
+  # Le sable en haut 
+  geom_polygon(data = sable_haut, aes(x = x, y = y), fill = "#C43142FF", alpha = 0.8) +
+  # Le filet de sable qui coule au centre
+  geom_segment(aes(x = 0, y = 0, xend = 0, yend = -0.2), color = "#C43142FF", size = 1.5) +
+  
+  # Le cadre en verre du sablier (bordure bleue)
+  geom_polygon(data = cadre_sablier, aes(x = x, y = y), fill = NA, color = "#4D6291FF", size = 2) +
+  
+  # Annotations textuelles
+  annotate("text", x = 0, y = 1.3, label = "🚚 Dépôt par camion\n(Intervention Logistique)", 
+           fontface = "bold", size = 4.5, color = "#4D6291FF") +
+  
+  annotate("text", x = 1.3, y = 0, label = "Siphonnage\npar les usagers", 
+           fontface = "italic", size = 4, color = "grey40", hjust = 0) +
+  # Petite flèche pour le siphonnage
+  geom_curve(aes(x = 1.2, y = 0.5, xend = 0.5, yend = 0), curvature = 0.3, 
+             arrow = arrow(length = unit(0.2, "cm")), color = "grey40") +
+  
+  annotate("text", x = 0, y = -1.3, label = "🚨 Retour à 0 vélo\nTemps de survie moyen : ~4 Heures", 
+           fontface = "bold", size = 5, color = "#C43142FF") +
+  
+  # Mise en page
+  coord_fixed(xlim = c(-1.5, 2.5), ylim = c(-1.5, 1.5)) +
+  
+  labs(
+    title = "L'inefficacité de la perfusion logistique",
+    subtitle = "Sur les stations critiques, le stock s'épuise bien plus vite qu'il ne peut être réapprovisionné"
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_text(face = "bold", size = 16, hjust = 0.5),
+    plot.subtitle = element_text(size = 12, hjust = 0.5, color = "grey30", margin = margin(b = 20))
+  )
+```

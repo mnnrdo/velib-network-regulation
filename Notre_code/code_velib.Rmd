@@ -1,0 +1,207 @@
+---
+title: "code_velib"
+output: html_document
+date: "2026-03-11"
+---
+
+## Sujet 2 : Hackathlon Vélib’ Métropole - Régulation des stations
+
+# =====================================================
+# 1 LIBRAIRIES
+# =====================================================
+
+library(tidyverse)
+library(readxl)
+library(lubridate)
+library(janitor)
+
+# =====================================================
+# 2 CHEMIN DES DONNEES
+# =====================================================
+
+base_path <- "path/to/Sujet_2_Velib/Data/14-Hackathon" # Adapter selon l'emplacement local des données
+
+# =====================================================
+# 3 FONCTION POUR LIRE TOUS LES EXCEL
+# =====================================================
+
+read_all_excel <- function(folder){
+
+  files <- list.files(
+    path = folder,
+    pattern = "\\.xlsx$",
+    recursive = TRUE,
+    full.names = TRUE
+  )
+
+  df_list <- lapply(files, function(f){
+
+    read_excel(f, col_types = "text")
+
+  })
+
+  bind_rows(df_list)
+}
+
+# =====================================================
+# 4 COURSES USAGERS
+# =====================================================
+
+courses_path <- paste0(base_path,"/01_Courses_usagers")
+
+courses <- read_all_excel(courses_path)
+
+courses <- courses %>%
+  clean_names()
+
+# conversion dates
+courses$date_depart <- parse_date_time(
+  courses$date_depart,
+  orders = c("ymd HMS","ymd HM","dmy HMS","dmy HM")
+)
+
+courses$date_arrivee <- parse_date_time(
+  courses$date_arrivee,
+  orders = c("ymd HMS","ymd HM","dmy HMS","dmy HM")
+)
+
+# conversion numériques
+courses <- courses %>%
+  mutate(
+    distance_parcourue_en_metres =
+      as.numeric(distance_parcourue_en_metres),
+    duree_en_secondes =
+      as.numeric(duree_en_secondes),
+    vitesse_maximum =
+      as.numeric(vitesse_maximum)
+  )
+
+# =====================================================
+# 5 HISTORIQUE REMPLISSAGE STATIONS
+# =====================================================
+
+stations_path <- paste0(base_path,"/02_Historique_remplissage_stations")
+
+stations <- read_all_excel(stations_path)
+
+stations <- stations %>%
+  clean_names()
+
+stations$date_mise_a_jour <- parse_date_time(
+  stations$date_mise_a_jour,
+  orders = c("ymd HMS","ymd HM","dmy HMS","dmy HM")
+)
+
+stations <- stations %>%
+  mutate(
+    vm_disponibles = as.numeric(vm_disponibles),
+    vae_disponibles = as.numeric(vae_disponibles),
+    total_bikes = vm_disponibles + vae_disponibles
+  )
+
+# =====================================================
+# 6 REGULATION ENTRE STATIONS
+# =====================================================
+
+regulation_stations_path <- paste0(
+  base_path,
+  "/03_Régulation_mouvements_stations"
+)
+
+regulation_stations <- read_all_excel(regulation_stations_path)
+
+regulation_stations <- regulation_stations %>%
+  clean_names() %>%
+  mutate(
+    total = as.numeric(total),
+    vae = as.numeric(vae),
+    vm = as.numeric(vm)
+  )
+
+# =====================================================
+# 7 ATELIERS -> STATIONS
+# =====================================================
+
+ateliers_stations_path <- paste0(
+  base_path,
+  "/04_Régulation_mouvements_ateliers/ateliers-vers-stations"
+)
+
+ateliers_to_stations <- read_all_excel(ateliers_stations_path)
+
+ateliers_to_stations <- ateliers_to_stations %>%
+  clean_names() %>%
+  mutate(
+    total = as.numeric(total),
+    vae = as.numeric(vae),
+    vm = as.numeric(vm),
+    type_mouvement = "injection"
+  )
+
+# =====================================================
+# 8 STATIONS -> ATELIERS
+# =====================================================
+
+stations_ateliers_path <- paste0(
+  base_path,
+  "/04_Régulation_mouvements_ateliers/stations-vers-ateliers"
+)
+
+stations_to_ateliers <- read_all_excel(stations_ateliers_path)
+
+stations_to_ateliers <- stations_to_ateliers %>%
+  clean_names() %>%
+  mutate(
+    total = as.numeric(total),
+    vae = as.numeric(vae),
+    vm = as.numeric(vm),
+    type_mouvement = "maintenance"
+  )
+
+# =====================================================
+# 9 VELOS ABANDONNES
+# =====================================================
+
+abandoned_path <- paste0(
+  base_path,
+  "/05_Signalements_vélos_abandonnnés"
+)
+
+abandoned <- read_all_excel(abandoned_path)
+
+abandoned <- abandoned %>%
+  clean_names()
+
+abandoned$date_de_signalement <- parse_date_time(
+  abandoned$date_de_signalement,
+  orders = c("ymd HMS","ymd HM","dmy HMS","dmy HM")
+)
+
+# =====================================================
+# 10 FLOTTE DE VEHICULES
+# =====================================================
+
+fleet <- tibble(
+  type = c("camion","camion","plateau","plateau"),
+  nombre = c(22,18,15,6),
+  capacite_velos = c(6,15,13,15)
+)
+
+fleet <- fleet %>%
+  mutate(capacite_totale = nombre * capacite_velos)
+
+total_transport_capacity <- sum(fleet$capacite_totale)
+
+# =====================================================
+# 11 VERIFICATION
+# =====================================================
+
+cat("Courses :", dim(courses), "\n")
+cat("Stations :", dim(stations), "\n")
+cat("Regulation stations :", dim(regulation_stations), "\n")
+cat("Ateliers -> stations :", dim(ateliers_to_stations), "\n")
+cat("Stations -> ateliers :", dim(stations_to_ateliers), "\n")
+cat("Abandoned :", dim(abandoned), "\n")
+cat("Fleet :", dim(fleet), "\n")
+
+print(paste("Capacité totale de transport :", total_transport_capacity))
