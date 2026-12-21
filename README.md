@@ -4,6 +4,12 @@ Statistical case study of station imbalances across the Paris **Vélib’ Métro
 
 **Team:** Manon Roux--De Oliveira, Clarence Bosser, Gaétan Lagathu.
 
+### Documentation & Reports
+
+- **[Executive Summary (English)](SUMMARY_EN.md)** — Publication-grade 2–3 page synthesis of methodology, key metrics, incentive design, and roadmap.
+- **[Full Report Translation (English)](REPORT_EN.md)** — Complete, faithful English translation of all 53 pages.
+- **[Original Report (French PDF, 53 pages with figures)](etude_de_cas_velib.pdf)** — Original French case study including all charts, Kaplan–Meier plots, and maps.
+
 ---
 
 ## Problem Statement
@@ -33,7 +39,9 @@ The study covers the full operational lifecycle of a bike across **1,443 station
 
 ## Contents
 
-- `etude_de_cas_velib.pdf` — Full 53-page report (in French).
-- `Notre_code/` — R Markdown analysis scripts (`tidyverse`, `readxl`, `lubridate`, `janitor`, `ggplot2`).
+- [`SUMMARY_EN.md`](SUMMARY_EN.md) — Executive scientific summary (English).
+- [`REPORT_EN.md`](REPORT_EN.md) — Complete translation of the 53-page report (English).
+- [`etude_de_cas_velib.pdf`](etude_de_cas_velib.pdf) — Original 53-page report (French, with all figures and maps).
+- [`Notre_code/`](Notre_code/) — R Markdown analysis scripts (`tidyverse`, `readxl`, `lubridate`, `janitor`, `ggplot2`).
 
 > **Note on data:** Raw hackathon datasets are not included in this repository; script paths must be pointed to a local copy of the Vélib’ hackathon Excel archives to re-run the R Markdown files.
